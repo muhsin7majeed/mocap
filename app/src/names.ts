@@ -2,6 +2,7 @@
 export const RULES: [string, RegExp][] = [
   ["hips", /^(hips?|pelvis|root_?hips?)$/], ["neck", /^neck_?0*1?$/], ["head", /^head$/], ["chest", /^(upper_?chest|chest|spine_?0*[23]|ribcage)$/],
   ["shoulder", /^(shoulder|clavicle|collar_?bone|collar)$/], ["upperArm", /^(upper_?arm|arm|shoulder_?joint)$/], ["lowerArm", /^(lower_?arm|fore_?arm|elbow)$/], ["hand", /^(hand|palm|wrist)$/],
+  ["thumb", /^(hand_?thumb_?0*1|f?_?thumb_?0*1|thumb_?(metacarpal|proximal)|finger_?(thumb|0))$/], ["middle", /^(hand_?middle_?0*1|f?_?middle_?0*1|middle_?proximal|finger_?middle|digit_?31)$/], ["ring", /^(hand_?ring_?0*1|f?_?ring_?0*1|ring_?proximal|finger_?ring|digit_?41)$/],
   ["index", /^(hand_?index_?0*1|f?_?index_?0*1|index_?proximal|finger_?index|digit_?21)$/], ["little", /^(hand_?(pinky|little)_?0*1|f?_?(pinky|little)_?0*1|(little|pinky)_?proximal|finger_?(little|pinky)|digit_?51)$/],
   ["upperLeg", /^(up_?leg|upper_?leg|thigh)$/], ["lowerLeg", /^(leg|lower_?leg|calf|shin|knee)$/], ["foot", /^(foot|ankle)$/], ["toes", /^(toes?|toe_?base|ball|digit_?11)$/]];
 /** Slots a bone name could fill. Exporters often append a running number, so names are also tried without it. */

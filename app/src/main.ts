@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { FPS, I, K, LABEL, LINKS, NAMES, gauss, type Track } from "./keypoints";
-import { detect, loadModel, openVideo, seek, trackVideo } from "./tracker";
+import { detect, loadHands, loadModel, openVideo, seek, trackVideo } from "./tracker";
 import { resample, syncByAudio, syncByMotion, warp } from "./align";
 import { liveMotion, smoothMotion, toMotion, type Motion } from "./motion";
 import { Character, SLOTS, type Baked, type Mapping, type Pin, type PinJoint, type Slot } from "./rig";
@@ -10,10 +10,11 @@ import { Viewport } from "./viewport";
 import { MODES, Neutral, applyMode, modeById, needsNeutral, trackedPoints } from "./modes";
 import { Phone } from "./phone";
 import { Fuser } from "./fuse";
+import { HAND_POSES, LiveHands, SIDES, findHands, fuseHands, withKnuckles, type HandPose, type HandSeen, type HandTrack, type Hold, type Side } from "./hands";
 import type { SolveDone } from "./solve.worker";
 
 interface Edit { k: number; f: number; du: number; dv: number }
-interface View { id: number; name: string; blob: Blob; url: string; video: HTMLVideoElement; track?: Track; role: "same" | "repeat"; nudge: number; sync?: { frames: number; how: "sound" | "movement" | "clock" }; map?: Float32Array; edits: Edit[]; obs?: Track; session?: string; startedAt?: number }
+interface View { id: number; name: string; blob: Blob; url: string; video: HTMLVideoElement; track?: Track; hands?: HandTrack; role: "same" | "repeat"; nudge: number; sync?: { frames: number; how: "sound" | "movement" | "clock" }; map?: Float32Array; edits: Edit[]; obs?: Track; session?: string; startedAt?: number }
 type Step = "character" | "capture" | "clean" | "export";
 const $ = <T extends HTMLElement>(s: string) => document.querySelector(s) as T;
 type Kid = Node | string | null | false | undefined;
@@ -26,9 +27,11 @@ const vp = new Viewport($("#stage")), side = $("#side");
 let step: Step = "character", char: Character | null = null, pick: Slot | null = null, views: View[] = [], uid = 1;
 let motion: Motion | null = null, joints: Float32Array | null = null, cams: Float64Array | null = null, quality = new Float32Array(0), baked: Baked | null = null, short = new Map<number, number>();
 let t = 0, playing = false, range = { from: 0, to: 0 }, busy: { label: string; f: number; stop?: AbortController } | null = null;
-let pins: Pin[] = [], onPin: number | null = null, propOn: THREE.Object3D | null = null, showSolved = true;
-const opt = { mode: "full", neutral: 0, height: 170, leg: 0, smooth: 1, pitch: 0, roll: 0, head: 0, lockFeet: true, inPlace: false, clip: "Take 1", keepMesh: true, keepClips: true, origin: false, wait: 5, length: 10 };
+let holds: Hold[] = [], pins: Pin[] = [], onPin: number | null = null, propOn: THREE.Object3D | null = null, showSolved = true;
+const opt = { mode: "full", fingers: {} as Record<string, boolean>, neutral: 0, height: 170, leg: 0, smooth: 1, pitch: 0, roll: 0, head: 0, lockFeet: true, inPlace: false, clip: "Take 1", keepMesh: true, keepClips: true, origin: false, wait: 5, length: 10 };
 try { Object.assign(opt, JSON.parse(localStorage.getItem("mocap:body") ?? "{}")); } catch { /* storage unavailable */ }
+/** Fingers follow the mode's own setting until the user chooses for that mode. */
+const fingersOn = () => (opt.fingers[opt.mode] ?? modeById(opt.mode).track.includes("fingersL")) && !!char?.hasFingers();
 const legM = () => (opt.leg || opt.height * .491) / 100;
 
 // ---------- messages ----------
@@ -79,28 +82,34 @@ async function startCamera(id = camId) {
 type Seen = NonNullable<ReturnType<typeof detect>> & { at: number };
 const seen: { web: Seen | null; phone: Seen | null } = { web: null, phone: null }; let fuser = new Fuser, liveOn = false, phoneCanvas = el("canvas"), turn: "web" | "phone" = "web";
 async function live() {
-  if (liveOn) return; liveOn = true; const last = { web: -1, phone: -1 }, models: Partial<Record<"web" | "phone", Awaited<ReturnType<typeof loadModel>>>> = {}, loading = new Set<string>(); let odd = 0;
+  if (liveOn) return; liveOn = true; const last = { web: -1, phone: -1 }, models: Partial<Record<"web" | "phone", Awaited<ReturnType<typeof loadModel>>>> = {}, loading = new Set<string>(), held: Record<"web" | "phone", Partial<Record<Side, HandSeen & { at: number }>>> = { web: {}, phone: {} }; let odd = 0;
   const loop = () => {
     const web = camVideo, ph = phone.state === "live" ? phone.video : null; if (!web && !ph) { liveOn = false; seen.web = seen.phone = null; liveState = null; if (step === "capture") char?.reset(); return; }
     requestAnimationFrame(loop); if (busy || step !== "capture" || (rec && odd++ % 2)) return;
     // cameras take turns, so the page stays responsive on small GPUs
     turn = turn === "web" && ph ? "phone" : web ? "web" : "phone"; const id = turn, v = id === "web" ? web! : ph!; if (v.readyState < 2 || !v.videoWidth || v.currentTime === last[id]) return;
     const m = models[id]; if (!m) { if (!loading.has(id)) { loading.add(id); loadModel("full", id).then(x => { models[id] = x; }, fail); } return; }
-    last[id] = v.currentTime; const now = performance.now(), r = detect(m, v); paint(id === "web" ? camCanvas! : phoneCanvas, v, r?.uv ?? null, r?.conf ?? null, null); seen[id] = r ? { ...r, at: now } : null;
+    if (fingersOn() && !handModel && !loading.has("hands")) { loading.add("hands"); loadHands().then(x => { handModel = x; }, fail); }
+    last[id] = v.currentTime; const now = performance.now(), r = detect(m, v), found = r && handModel && fingersOn() && (handSkip = !handSkip) ? findHands(handModel, v, r, false, handTurn = handTurn === "L" ? "R" : "L") : {};
+    for (const s of SIDES) { const h = found[s]; if (h) { liveHands.see(s, h, now); held[id][s] = { ...h, at: now }; } } // fingers are looked for every other frame; the last knuckles stand in between
+    for (const s of SIDES) { const h = held[id][s]; if (!r || !fingersOn() || !h || now - h.at > 250) continue; for (const [k, d] of [[I[`ix${s}`], h.index], [I[`pk${s}`], h.little]] as const) for (let c = 0; c < 3; c++) r.m3d[k * 3 + c] = r.m3d[I[`wr${s}`] * 3 + c] + d[c]; }
+    paint(id === "web" ? camCanvas! : phoneCanvas, v, r?.uv ?? null, r?.conf ?? null, null, fingersOn() ? SIDES.flatMap(s => { const h = held[id][s]; return h && now - h.at < 250 ? [{ side: s, uv: h.uv }] : []; }) : []); seen[id] = r ? { ...r, at: now } : null;
     if (!char || char.missing().length) return; const a = seen.web && now - seen.web.at < 400 ? seen.web : null, b = seen.phone && now - seen.phone.at < 400 ? seen.phone : null; if (!a && !b) return;
     const p = a && b ? fuser.add(a.m3d, a.conf, b.m3d, b.conf) : (a ?? b)!.m3d; const mode = modeById(opt.mode), m1 = liveMotion(steady(p, now), legM());
-    if (needsNeutral(mode) && !neutral.ready) neutral.add(m1.p); char.poseLive(applyMode(m1, mode, neutral));
+    if (needsNeutral(mode) && !neutral.ready) neutral.add(m1.p); char.poseLive({ ...applyMode(m1, mode, neutral), fingers: fingersOn() ? liveHands.get(now) : undefined });
     const g = $("#angle"); if (g) g.textContent = !a || !b ? "Waiting for both cameras to see you." : fuser.seen < 30 ? "Learning the camera angle…" : angleText(fuser.angle);
   }; loop();
 }
 const angleText = (d: number) => `Cameras are about ${Math.round(d / 5) * 5}° apart. ${d < 40 ? "Move them further apart for better depth." : d > 125 ? "Bring them closer, to 60 to 90°." : "Good."}`;
 const phone = new Phone(() => { if (phone.state === "live") void live(); else { fuser = new Fuser; seen.phone = null; } if (step === "capture" && !busy) draw(); }, (f, session, startedAt) => { void addViews([f], { session, startedAt }); }, () => say("The phone's video didn't arrive. Check the phone's screen.", true));
-let neutral = new Neutral;
-function setMode(id: string) { opt.mode = id; neutral = new Neutral; saveBody(); if (!recording() && !counting) char?.reset(); if (joints) resolve().catch(fail); draw(); }
+let neutral = new Neutral, liveHands = new LiveHands, handTurn: Side = "L", handSkip = false, handModel: Awaited<ReturnType<typeof loadHands>> | null = null;
+function setFingers(on: boolean) { opt.fingers[opt.mode] = on; saveBody(); liveHands = new LiveHands; if (!recording() && !counting) char?.reset(); if (joints) (on && views.some(v => !v.hands) ? build() : resolve()).catch(fail); draw(); }
+function setMode(id: string) { opt.mode = id; neutral = new Neutral; saveBody(); if (!recording() && !counting) char?.reset(); if (joints) (fingersOn() && views.some(v => !v.hands) ? build() : resolve()).catch(fail); draw(); }
 /** Buttons come straight from the MODES table. */
 function modePicker() {
   const m = modeById(opt.mode); return el("div", { class: "stack" }, el("div", { class: "row", role: "group", "aria-label": "What to capture" }, ...MODES.map(x => el("button", { "aria-pressed": x === m, disabled: !!busy, onclick: () => { if (x !== m) setMode(x.id); } }, x.label)),
-    needsNeutral(m) && step === "capture" && (stream || phone.state === "live") ? el("button", { class: "link", onclick: () => { neutral = new Neutral; say("Sit up straight and face forward."); } }, "Recentre") : null, needsNeutral(m) && step === "clean" ? el("button", { class: "link", onclick: () => { opt.neutral = Math.round(t); remotion(); } }, "I'm sitting straight in this frame") : null), m.tip && step === "capture" ? el("p", { class: "soft" }, m.tip) : null);
+    needsNeutral(m) && step === "capture" && (stream || phone.state === "live") ? el("button", { class: "link", onclick: () => { neutral = new Neutral; say("Sit up straight and face forward."); } }, "Recentre") : null, needsNeutral(m) && step === "clean" ? el("button", { class: "link", onclick: () => { opt.neutral = Math.round(t); remotion(); } }, "I'm sitting straight in this frame") : null), m.tip && step === "capture" ? el("p", { class: "soft" }, m.tip) : null,
+    char?.hasFingers() ? check("Track fingers", fingersOn(), setFingers, !!busy || recording()) : step === "capture" && char && !char.missing().length ? el("p", { class: "soft" }, "Finger tracking is off: this character has no matched finger bones.") : null, fingersOn() && step === "capture" && m.track.includes("legL") ? el("p", { class: "soft" }, "Fingers are small from far away. Expect less detail beyond about 3 m.") : null);
 }
 let slowTimer = 0, slow = false;
 async function connectPhone(ip?: string) { slow = false; await phone.open(ip); clearTimeout(slowTimer); slowTimer = window.setTimeout(() => { if (phone.state === "waiting") { slow = true; if (step === "capture" && !busy) draw(); } }, 12000); }
@@ -167,7 +176,7 @@ function captureStep() {
       busy ? el("div", { class: "stack" }, el("p", { id: "busytext" }, busy.label), el("progress", { id: "busybar", max: 1, value: busy.f }), busy.stop ? el("button", { onclick: () => busy?.stop?.abort() }, "Stop") : null)
         : el("div", { class: "row" }, el("button", { class: "main", disabled: !char || !!char.missing().length || recording() || phone.receiving, onclick: () => build().catch(fail) }, phone.receiving ? "Receiving phone video…" : motion ? "Build again" : "Build motion"), motion ? el("button", { onclick: () => go("clean") }, "Go to clean up") : null)) : null];
 }
-const saveBody = () => { try { localStorage.setItem("mocap:body", JSON.stringify({ height: opt.height, leg: opt.leg, mode: opt.mode })); } catch { /* storage unavailable */ } };
+const saveBody = () => { try { localStorage.setItem("mocap:body", JSON.stringify({ height: opt.height, leg: opt.leg, mode: opt.mode, fingers: opt.fingers })); } catch { /* storage unavailable */ } };
 const select = (label: string, val: number, opts: [number, string][], fn: (v: number) => void) => el("select", { "aria-label": label, onchange: (e: Event) => fn(+(e.target as HTMLSelectElement).value) }, ...opts.map(([v, s]) => el("option", { value: v, selected: v === val }, s)));
 const num = (label: string, val: number | string, min: number, max: number, fn: (v: number) => void) => el("label", { class: "field" }, label, el("input", { type: "number", min, max, value: String(val), onchange: (e: Event) => { const i = e.target as HTMLInputElement, x = parseFloat(i.value); fn(Number.isFinite(x) ? Math.min(max, Math.max(min, x)) : 0); } }));
 function setBusy(label: string | null, f = 0, stop?: AbortController) { const was = busy; busy = label ? { label, f, stop } : null; const b = $<HTMLProgressElement>("#busybar"); if (was && busy && b) { b.value = f; $("#busytext").textContent = label; } else draw(); }
@@ -186,25 +195,26 @@ function applyEdits(o: Track, edits: Edit[]): Track {
       if (w > 0) { const i = f * K + k; uv[i * 2] += du; uv[i * 2 + 1] += dv; conf[i] = Math.max(conf[i], w === 1 ? 3 : w); } } }
   return { ...o, uv, conf };
 }
+const seenIn = (v: View) => withKnuckles(v.track!, fingersOn() ? v.hands : undefined);
 async function build() {
   const stop = new AbortController; if (stream) stopCamera();
   try {
-    for (const [i, v] of views.entries()) if (!v.track) { const l = `Tracking video ${i + 1} of ${views.length}: `; setBusy(`${l}loading`, 0, stop); v.track = await trackVideo(v.video, f => setBusy(`${l}${Math.round(f * 100)}%`, f, stop), stop.signal); }
+    for (const [i, v] of views.entries()) if (!v.track || (fingersOn() && !v.hands)) { const l = `Tracking video ${i + 1} of ${views.length}: `; setBusy(`${l}loading`, 0, stop); const r = await trackVideo(v.video, f => setBusy(`${l}${Math.round(f * 100)}%`, f, stop), stop.signal, fingersOn(), v.track); v.track = r.track; v.hands = r.hands ?? v.hands; }
     const ref = views[0];
     for (const v of views.slice(1)) if (v.role === "same" && !v.sync) { setBusy(`Lining up ${v.name}`, .5); const near = ref.session && ref.session === v.session ? (ref.startedAt! - v.startedAt!) / 1000 * FPS : undefined; let s = await syncByAudio(ref.blob, v.blob); if (s !== null && near !== undefined && Math.abs(s - near) > 12) s = null;
-      if (s === null && near !== undefined) { v.sync = { frames: syncByMotion(ref.track!, v.track!, near), how: "clock" }; continue; } v.sync = s !== null ? { frames: s, how: "sound" } : { frames: syncByMotion(ref.track!, v.track!), how: "movement" }; }
+      if (s === null && near !== undefined) { v.sync = { frames: syncByMotion(ref.track!, v.track!, near, ref.hands, v.hands), how: "clock" }; continue; } v.sync = s !== null ? { frames: s, how: "sound" } : { frames: syncByMotion(ref.track!, v.track!, undefined, ref.hands, v.hands), how: "movement" }; }
     opt.neutral = 0; await resolve(true); range = { from: 0, to: motion!.n - 1 }; t = 0; $("#timeline").hidden = false; setBusy(null); go("clean");
   } finally { setBusy(null); }
 }
 async function resolve(first = false) {
   const ref = views[0].track!, n = ref.n; setBusy("Building the 3D motion", .05);
   try {
-    for (const [i, v] of views.entries()) { if (i === 0) v.map = Float32Array.from({ length: n }, (_, f) => f); else if (v.role === "same") v.map = Float32Array.from({ length: n }, (_, f) => f + v.sync!.frames + v.nudge); else if (first || !v.map) v.map = warp(ref, v.track!); v.obs = applyEdits(resample(v.track!, v.map), v.edits); }
+    for (const [i, v] of views.entries()) { if (i === 0) v.map = Float32Array.from({ length: n }, (_, f) => f); else if (v.role === "same") v.map = Float32Array.from({ length: n }, (_, f) => f + v.sync!.frames + v.nudge); else if (first || !v.map) v.map = warp(ref, v.track!); v.obs = applyEdits(resample(seenIn(v), v.map), v.edits); }
     // parts this mode ignores shouldn't pull on the solution; the hips stay, because the torso is measured from them
     const use = trackedPoints(modeById(opt.mode)), mute = () => { for (const v of views) for (let i = 0; i < v.obs!.conf.length; i++) { const k = i % K; if (!use.has(k) && k !== I.hipL && k !== I.hipR) v.obs!.conf[i] = Math.min(v.obs!.conf[i], .05); } };
     const run = async () => { mute(); const d = await solve(views.map(v => v.obs!), views.map((v, i) => i && v.role === "repeat" ? 25 : 10), legM(), f => setBusy("Building the 3D motion", f)); joints = d.joints; cams = d.cams; };
     await run();
-    if (first && views.some((v, i) => i && v.role === "repeat")) for (let pass = 0; pass < 2; pass++) { views.forEach((v, i) => { if (i && v.role === "repeat") { v.map = refine(v, i); v.obs = applyEdits(resample(v.track!, v.map), v.edits); } }); await run(); }
+    if (first && views.some((v, i) => i && v.role === "repeat")) for (let pass = 0; pass < 2; pass++) { views.forEach((v, i) => { if (i && v.role === "repeat") { v.map = refine(v, i); v.obs = applyEdits(resample(seenIn(v), v.map), v.edits); } }); await run(); }
     measure(); remotion();
   } finally { setBusy(null); }
 }
@@ -225,8 +235,8 @@ function measure() {
   const n = views[0].track!.n, ks = NAMES.map((s, k) => /^(sh|el|wr|hip|kn|an)/.test(s) ? k : -1).filter(k => k >= 0 && trackedPoints(modeById(opt.mode)).has(k)); quality = new Float32Array(n);
   for (let f = 0; f < n; f++) { let bad = 0; for (const k of ks) { let seen = 0, err = 0; views.forEach((v, i) => { const c = Math.min(1, v.obs!.conf[f * K + k]); seen = Math.max(seen, c); if (c > .6 && !(i && v.role === "repeat")) { const [x, y] = project(i, f, k); err = Math.max(err, Math.hypot(x - v.obs!.uv[(f * K + k) * 2], y - v.obs!.uv[(f * K + k) * 2 + 1])); } }); if (seen < .5 || err > 40) bad++; } quality[f] = bad / ks.length; }
 }
-function remotion() { if (!joints) return; motion = toMotion(joints, { pitch: opt.pitch * Math.PI / 180, roll: opt.roll * Math.PI / 180 }); { const mode = modeById(opt.mode); motion = applyMode(motion, mode, needsNeutral(mode) ? Neutral.around(motion, opt.neutral) : null); } motion = smoothMotion(motion, opt.smooth); rebake(); }
-function rebake() { if (!motion || !char || char.missing().length) return; const r = char.bake(motion, { pins, lockFeet: opt.lockFeet, inPlace: opt.inPlace, from: 0, to: motion.n - 1 }); baked = r.baked; short = r.short; char.show(baked, t); strip(); }
+function remotion() { if (!joints) return; motion = toMotion(joints, { pitch: opt.pitch * Math.PI / 180, roll: opt.roll * Math.PI / 180 }); { const mode = modeById(opt.mode); motion = applyMode(motion, mode, needsNeutral(mode) ? Neutral.around(motion, opt.neutral) : null); } motion = smoothMotion(motion, opt.smooth); if (fingersOn()) { const vs = views.filter(v => v.hands && v.map).map(v => ({ hands: v.hands!, map: v.map!, weight: v.role === "repeat" ? .5 : 1 })); if (vs.length) motion.fingers = fuseHands(vs, motion.n, opt.smooth); } rebake(); }
+function rebake() { if (!motion || !char || char.missing().length) return; const r = char.bake(motion, { pins, holds, lockFeet: opt.lockFeet, inPlace: opt.inPlace, from: 0, to: motion.n - 1 }); baked = r.baked; short = r.short; char.show(baked, t); strip(); }
 
 // ---------- clean up ----------
 const canvases = new Map<number, HTMLCanvasElement>(); let drag: { v: View; k: number; u: number; w: number } | null = null, resolveTimer = 0;
@@ -236,16 +246,20 @@ function viewCard(v: View, i: number) {
   const at = (e: PointerEvent) => { const r = c.getBoundingClientRect(), W = v.video.videoWidth, H = v.video.videoHeight, s = Math.min(r.width / W, r.height / H), q = 1920 / Math.max(W, H); return { u: ((e.clientX - r.left - r.width / 2) / s) * q, w: ((e.clientY - r.top - r.height / 2) / s) * q, near: 20 / s * q }; };
   c.addEventListener("pointerdown", e => { if (busy) return; pause(); const p = at(e), f = Math.round(t); let best = -1, bd = p.near; for (let k = 0; k < K; k++) { const d = Math.hypot(v.obs!.uv[(f * K + k) * 2] - p.u, v.obs!.uv[(f * K + k) * 2 + 1] - p.w); if (d < bd) { bd = d; best = k; } } if (best >= 0) { drag = { v, k: best, u: p.u, w: p.w }; c.setPointerCapture(e.pointerId); hint(LABEL(best)); } });
   c.addEventListener("pointermove", e => { if (drag?.v !== v) return; const p = at(e); drag.u = p.u; drag.w = p.w; paintViews(); });
-  c.addEventListener("pointerup", () => { if (drag?.v !== v) return; const { k, u, w } = drag, f = Math.round(t), old = v.edits.find(x => x.k === k && x.f === f), o = (f * K + k) * 2, du = u - v.obs!.uv[o], dv = w - v.obs!.uv[o + 1]; drag = null; hint(null); if (Math.hypot(du, dv) < 2) return; if (old) { old.du += du; old.dv += dv; } else { const raw = resample(v.track!, v.map!).uv; v.edits.push({ k, f, du: u - raw[o], dv: w - raw[o + 1] }); } later(); });
+  c.addEventListener("pointerup", () => { if (drag?.v !== v) return; const { k, u, w } = drag, f = Math.round(t), old = v.edits.find(x => x.k === k && x.f === f), o = (f * K + k) * 2, du = u - v.obs!.uv[o], dv = w - v.obs!.uv[o + 1]; drag = null; hint(null); if (Math.hypot(du, dv) < 2) return; if (old) { old.du += du; old.dv += dv; } else { const raw = resample(seenIn(v), v.map!).uv; v.edits.push({ k, f, du: u - raw[o], dv: w - raw[o + 1] }); } later(); });
   return el("div", { class: "view" }, el("div", { class: "screen" }, v.video, c), el("div", { class: "bar" }, el("b", { title: v.name }, v.name),
     i && v.role === "same" ? el("small", {}, v.sync!.how === "clock" ? "Lined up by clock and movement" : `Lined up by ${v.sync!.how}`) : i ? el("small", {}, "Repeated take") : null, i && v.role === "same" ? el("span", { class: "row" }, el("button", { "aria-label": "Shift one frame earlier", onclick: () => { v.nudge--; later(); draw(); } }, "−"), el("small", {}, `${v.nudge > 0 ? "+" : ""}${v.nudge} frames`), el("button", { "aria-label": "Shift one frame later", onclick: () => { v.nudge++; later(); draw(); } }, "+")) : null,
     v.edits.length ? el("button", { class: "link push", onclick: () => { v.edits = []; later(); draw(); } }, `Undo ${v.edits.length} ${v.edits.length === 1 ? "fix" : "fixes"}`) : null));
 }
 const slider = (label: string, val: number, min: number, max: number, st: number, unit: string, fn: (v: number) => void) => { const o = el("output", {}, `${val}${unit}`); return el("label", { class: "field" }, el("span", {}, label, " ", o), el("input", { type: "range", min, max, step: st, value: String(val), oninput: (e: Event) => { const x = +(e.target as HTMLInputElement).value; o.textContent = `${x}${unit}`; }, onchange: (e: Event) => fn(+(e.target as HTMLInputElement).value) })); };
-const check = (label: string, val: boolean, fn: (v: boolean) => void) => el("label", { class: "check" }, el("input", { type: "checkbox", checked: val, onchange: (e: Event) => fn((e.target as HTMLInputElement).checked) }), label);
+const check = (label: string, val: boolean, fn: (v: boolean) => void, disabled = false) => el("label", { class: "check" }, el("input", { type: "checkbox", checked: val, disabled, onchange: (e: Event) => fn((e.target as HTMLInputElement).checked) }), label);
 const PIN_NAMES: Record<PinJoint, string> = { handR: "Right hand", handL: "Left hand", hips: "Hips", footR: "Right foot", footL: "Left foot" };
 const needMotion = () => [el("div", { class: "empty" }, el("p", {}, "No motion yet. Record or add a video first."), el("button", { class: "main", onclick: () => go("capture") }, "Go to capture"))];
 const time = (f: number) => `${(f / FPS).toFixed(2)} s`;
+let newPose: HandPose = "grip";
+const poseSelect = (label: string, val: HandPose, fn: (p: HandPose) => void) => el("select", { "aria-label": label, onchange: (e: Event) => fn((e.target as HTMLSelectElement).value as HandPose) }, ...Object.entries(HAND_POSES).map(([k, v]) => el("option", { value: k, selected: k === val }, v.label)));
+/** A new hand pose lasts as long as that hand's pin, if it is pinned now. */
+function addHold(side: Side) { const f = Math.round(t), p = pins.find(x => x.joint === `hand${side}` && f >= x.from && f <= x.to); holds.push({ id: uid++, side, pose: newPose, from: p?.from ?? f, to: p?.to ?? Math.min(motion!.n - 1, f + 15), ease: 8 }); rebake(); draw(); }
 function addPin(j: PinJoint) { const f = Math.round(t), at = char!.map[j]!.getWorldPosition(new THREE.Vector3); pins.push({ id: uid, joint: j, from: f, to: Math.min(motion!.n - 1, f + 15), at, ease: 8 }); onPin = uid++; propOn = null; rebake(); draw(); }
 function cleanStep() {
   if (!motion) return needMotion(); const rough = quality.reduce((s, q) => s + (q > .15 ? 1 : 0), 0);
@@ -257,6 +271,10 @@ function cleanStep() {
       el("div", { class: "row" }, el("select", { id: "pinjoint", "aria-label": "Body part to pin" }, ...Object.entries(PIN_NAMES).map(([k, v]) => el("option", { value: k }, v))), el("button", { onclick: () => addPin($<HTMLSelectElement>("#pinjoint").value as PinJoint) }, "Pin from this moment")),
       ...pins.map(p => el("div", { class: `pin${p.id === onPin ? " on" : ""}` }, el("div", { class: "row" }, el("b", {}, PIN_NAMES[p.joint]), el("small", {}, `${time(p.from)} to ${time(p.to)}`), (short.get(p.id) ?? 0) > .02 ? el("small", { class: "bad" }, `${Math.round(short.get(p.id)! * 100)} cm out of reach`) : null, el("button", { class: "link push", onclick: () => { pins = pins.filter(x => x !== p); if (onPin === p.id) onPin = null; rebake(); draw(); } }, "Remove")),
         el("div", { class: "row" }, el("button", { "aria-pressed": p.id === onPin, onclick: () => { onPin = onPin === p.id ? null : p.id; propOn = null; draw(); } }, "Move target"), el("button", { onclick: () => { p.from = Math.min(Math.round(t), p.to); rebake(); draw(); } }, "Start here"), el("button", { onclick: () => { p.to = Math.max(Math.round(t), p.from); rebake(); draw(); } }, "End here"), vp.props.children.length ? el("button", { onclick: () => { hint("Click the spot on the prop."); vp.onSurface = q => { p.at.copy(q); vp.onSurface = null; hint(null); rebake(); draw(); }; } }, "Pick on prop") : null))),
+      ...char?.hasFingers() ? [el("h3", {}, "Hand poses"), el("p", { class: "soft" }, "Set the fingers for part of the clip, such as a grip while a hand is pinned to a handle."),
+        el("div", { class: "row" }, el("select", { id: "holdside", "aria-label": "Which hand" }, el("option", { value: "R" }, "Right hand"), el("option", { value: "L" }, "Left hand")), poseSelect("New hand pose", newPose, p => { newPose = p; }), el("button", { onclick: () => addHold($<HTMLSelectElement>("#holdside").value as Side) }, "Add hand pose")),
+        ...holds.map(h => el("div", { class: "pin" }, el("div", { class: "row" }, el("b", {}, h.side === "L" ? "Left hand" : "Right hand"), el("small", {}, `${time(h.from)} to ${time(h.to)}`), el("button", { class: "link push", onclick: () => { holds = holds.filter(x => x !== h); rebake(); draw(); } }, "Remove")),
+          el("div", { class: "row" }, poseSelect("Hand pose", h.pose, p => { h.pose = p; rebake(); }), el("button", { onclick: () => { h.from = Math.min(Math.round(t), h.to); rebake(); draw(); } }, "Start here"), el("button", { onclick: () => { h.to = Math.max(Math.round(t), h.from); rebake(); draw(); } }, "End here"))))] : [],
       el("h3", {}, "Props"), el("div", { class: "row" }, fileButton("Add a prop (.glb)", ".glb", f => addProp(f[0]).catch(fail)), el("small", {}, "For placing pins. Not exported.")),
       ...vp.props.children.map(o => el("div", { class: `pin${o === propOn ? " on" : ""}` }, el("div", { class: "row" }, el("b", {}, o.name), el("button", { class: "link push", onclick: () => { if (propOn === o) propOn = null; vp.props.remove(o); draw(); } }, "Remove")), el("div", { class: "row" }, ...(["translate", "rotate"] as const).map(m => el("button", { "aria-pressed": propOn === o && vp.gizmo.mode === m, onclick: () => { propOn = o; onPin = null; vp.gizmo.setMode(m); draw(); } }, m === "translate" ? "Move" : "Turn")), num("Size (%)", Math.round(o.scale.x * 100), 1, 10000, v => { o.scale.setScalar((v || 100) / 100); }))))),
     el("section", { class: "block" }, el("h3", {}, "Motion"), modePicker(), slider("Smoothing", opt.smooth, 0, 4, .5, "", v => { opt.smooth = v; remotion(); }), check("Keep planted feet still", opt.lockFeet, v => { opt.lockFeet = v; rebake(); }), check("Stay in one place", opt.inPlace, v => { opt.inPlace = v; rebake(); }),
@@ -275,28 +293,30 @@ function exportStep() {
     el("div", { class: "row" }, el("button", { class: "main", onclick: () => { try { const { blob, keys, full } = makeFile(); const a = el("a", { href: URL.createObjectURL(blob), download: `${opt.clip.replace(/[^\w-]+/g, "_")}.glb` }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); say(`Saved ${(blob.size / 1048576).toFixed(1)} MB. Kept ${Math.round(keys / full * 100)}% of keyframes.`); } catch (e) { fail(e); } } }, "Save GLB")), el("p", { class: "soft" }, "Works in Godot, Unity (with a glTF importer), Unreal and Blender.")];
 }
 function makeFile() {
-  const c = char!, { baked: b } = c.bake(motion!, { pins, lockFeet: opt.lockFeet, inPlace: opt.inPlace, from: range.from, to: range.to });
+  const c = char!, { baked: b } = c.bake(motion!, { pins, holds, lockFeet: opt.lockFeet, inPlace: opt.inPlace, from: range.from, to: range.to });
   if (opt.origin) { const P = c.map.hips!.parent!, w = P.localToWorld(new THREE.Vector3().fromArray(b.hips)), a = P.worldToLocal(new THREE.Vector3), s = P.worldToLocal(new THREE.Vector3(w.x, 0, w.z)).sub(a); for (let i = 0; i < b.hips.length; i++) b.hips[i] -= s.getComponent(i % 3); }
   const r = exportGLB(c, b, { name: opt.clip, keepMesh: opt.keepMesh, keepClips: opt.keepClips }); c.show(baked!, t); return r;
 }
 
 // ---------- drawing ----------
-function paint(c: HTMLCanvasElement, v: HTMLVideoElement, uv: Float32Array | null, conf: Float32Array | null, solved: ((k: number) => [number, number]) | null) {
+function paint(c: HTMLCanvasElement, v: HTMLVideoElement, uv: Float32Array | null, conf: Float32Array | null, solved: ((k: number) => [number, number]) | null, hands: { side: Side; uv: ArrayLike<number> }[] = []) {
   const r = c.getBoundingClientRect(), d = Math.min(2, devicePixelRatio), W = Math.round(r.width * d), H = Math.round(r.height * d); if (!W) return; if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
   const g = c.getContext("2d")!; g.clearRect(0, 0, W, H); if (!uv || !conf) return; const s = Math.min(W / v.videoWidth, H / v.videoHeight) * Math.max(v.videoWidth, v.videoHeight) / 1920, X = (x: number) => W / 2 + x * s, Y = (y: number) => H / 2 + y * s, col = (k: number) => k > 0 && NAMES[k].endsWith("L") ? "#4f9bff" : NAMES[k].endsWith("R") ? "#ff8a4c" : "#fff";
   const line = (p: (k: number) => [number, number], w: number, style: (a: number) => string) => { g.lineWidth = w * d; for (const [a, b] of LINKS) { const A = p(a), B = p(b); g.strokeStyle = style(a); g.beginPath(); g.moveTo(X(A[0]), Y(A[1])); g.lineTo(X(B[0]), Y(B[1])); g.stroke(); } };
   if (solved) line(solved, 1.5, () => "#ffffffd0"); else line(k => [uv[k * 2], uv[k * 2 + 1]], 2, col);
+  for (const h of hands) { g.lineWidth = 1.5 * d; g.strokeStyle = h.side === "L" ? "#9cc6ff" : "#ffc09c"; g.beginPath(); for (let f = 0; f < 5; f++) { g.moveTo(X(h.uv[0]), Y(h.uv[1])); for (let j = 1 + f * 4; j < 5 + f * 4; j++) g.lineTo(X(h.uv[j * 2]), Y(h.uv[j * 2 + 1])); } g.stroke(); }
   for (let k = 0; k < K; k++) { g.globalAlpha = conf[k] < .5 ? .45 : 1; g.fillStyle = col(k); g.beginPath(); g.arc(X(uv[k * 2]), Y(uv[k * 2 + 1]), (conf[k] > 1 ? 6 : 4) * d, 0, 7); g.fill(); g.lineWidth = d; g.strokeStyle = "#11171a"; g.stroke(); } g.globalAlpha = 1;
 }
 function paintViews() {
   if (step !== "clean" || !motion) return; const f = Math.min(motion.n - 1, Math.round(t));
-  views.forEach((v, i) => { const c = canvases.get(v.id); if (!c || !v.obs) return; const uv = v.obs.uv.slice(f * K * 2, (f + 1) * K * 2), cf = v.obs.conf.slice(f * K, (f + 1) * K); if (drag?.v === v) { uv[drag.k * 2] = drag.u; uv[drag.k * 2 + 1] = drag.w; cf[drag.k] = 3; } paint(c, v.video, uv, cf, showSolved && cams ? k => project(i, f, k) : null); });
+  views.forEach((v, i) => { const c = canvases.get(v.id); if (!c || !v.obs) return; const uv = v.obs.uv.slice(f * K * 2, (f + 1) * K * 2), cf = v.obs.conf.slice(f * K, (f + 1) * K); if (drag?.v === v) { uv[drag.k * 2] = drag.u; uv[drag.k * 2 + 1] = drag.w; cf[drag.k] = 3; } paint(c, v.video, uv, cf, showSolved && cams ? k => project(i, f, k) : null, handsIn(v, f)); });
 }
+function handsIn(v: View, f: number) { const h = v.hands, u = v.map ? Math.round(v.map[f]) : -1; if (!h || !fingersOn() || u < 0 || u >= h.n) return []; return SIDES.flatMap((side, i) => h.w[u * 2 + i] ? [{ side, uv: h.uv.subarray((u * 2 + i) * 42, (u * 2 + i + 1) * 42) }] : []); }
 function strip() {
   const c = $<HTMLCanvasElement>("#strip"), w = c.clientWidth, h = 30, d = Math.min(2, devicePixelRatio), n = motion?.n ?? 0; if (!w || n < 2) return; c.width = w * d; c.height = h * d; const g = c.getContext("2d")!, x = (f: number) => f / (n - 1) * w; g.scale(d, d);
   for (let f = 0; f < n; f++) { g.fillStyle = quality[f] > .35 ? "#b3261e" : quality[f] > .15 ? "#d99a16" : "#a9b6bc"; g.fillRect(x(f), 0, w / n + .7, 8); }
   for (const q of motion!.feet) { g.fillStyle = q.side === "L" ? "#1f6fd6" : "#d2571f"; g.fillRect(x(q.from), q.side === "L" ? 11 : 16, Math.max(2, x(q.to) - x(q.from)), 3); }
-  g.fillStyle = "#1b2327"; for (const p of pins) g.fillRect(x(p.from), 22, Math.max(3, x(p.to) - x(p.from)), 5); g.fillStyle = "#ffffffb8"; g.fillRect(0, 0, x(range.from), h); g.fillRect(x(range.to), 0, w - x(range.to), h);
+  g.fillStyle = "#1b2327"; for (const p of pins) g.fillRect(x(p.from), 21, Math.max(3, x(p.to) - x(p.from)), 4); g.fillStyle = "#2e7d4f"; for (const q of holds) g.fillRect(x(q.from), 26, Math.max(3, x(q.to) - x(q.from)), 4); g.fillStyle = "#ffffffb8"; g.fillRect(0, 0, x(range.from), h); g.fillRect(x(range.to), 0, w - x(range.to), h);
 }
 function draw() {
   const y = side.scrollTop; canvases.clear(); side.replaceChildren(...({ character: characterStep, capture: captureStep, clean: cleanStep, export: exportStep }[step]() as Kid[]).filter((x): x is Node => !!x)); side.scrollTop = y;
@@ -332,4 +352,4 @@ const setScrub = new MutationObserver(() => { $<HTMLInputElement>("#scrub").max 
 requestAnimationFrame(frame); go("character");
 fetch(new URL("characters/mannequin.glb", document.baseURI)).then(r => r.arrayBuffer()).then(b => setCharacter(b, "Mannequin (sample)")).catch(fail);
 // lets the automated tests read results; nothing leaves the page
-Object.assign(window, { __mocap: { get motion() { return motion; }, get joints() { return joints; }, get baked() { return baked; }, get char() { return char; }, get views() { return views; }, get pins() { return pins; }, get short() { return short; }, get step() { return step; }, get busy() { return !!busy; }, get t() { return t; }, phone, get fuser() { return fuser; }, seen, setTime, makeFile, vp, opt, I, legM } });
+Object.assign(window, { __mocap: { get motion() { return motion; }, get joints() { return joints; }, get baked() { return baked; }, get char() { return char; }, get views() { return views; }, get pins() { return pins; }, get holds() { return holds; }, get liveHands() { return liveHands; }, fingersOn, get short() { return short; }, get step() { return step; }, get busy() { return !!busy; }, get t() { return t; }, phone, get fuser() { return fuser; }, seen, setTime, makeFile, vp, opt, I, legM } });

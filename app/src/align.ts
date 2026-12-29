@@ -1,4 +1,5 @@
 import { FPS, I, K, gauss, type Track } from "./keypoints";
+import type { HandTrack } from "./hands";
 /** Joint-to-joint distances look the same from every angle, so they can line videos up in time. */
 const PAIRS = [["wrL", "shL"], ["wrR", "shR"], ["wrL", "hipL"], ["wrR", "hipR"], ["anL", "hipL"], ["anR", "hipR"], ["knL", "shL"], ["knR", "shR"],
   ["anL", "anR"], ["knL", "knR"], ["wrL", "wrR"], ["wrL", "knL"], ["wrR", "knR"], ["nose", "knL"], ["nose", "knR"]].map(p => p.map(n => I[n as keyof typeof I]));
@@ -8,13 +9,17 @@ function features(t: Track) {
   for (let i = 0; i < t.n; i++) PAIRS.forEach(([a, b], j) => { const A = (i * K + a) * 3, B = (i * K + b) * 3; f[i * D + j] = Math.hypot(t.m3d[A] - t.m3d[B], t.m3d[A + 1] - t.m3d[B + 1], t.m3d[A + 2] - t.m3d[B + 2]); });
   return gauss(f, D, 2);
 }
-/** Frame offset o so that b[t+o] matches a[t], from body motion. `near` limits the search around a known estimate. */
-export function syncByMotion(a: Track, b: Track, near?: number): number {
-  const A = features(a), B = features(b);
+/** How far the four fingers of each hand are bent, 0 to 1 or so, and whether the hand was seen. */
+function bends(h: HandTrack) { const c = new Float32Array(h.n * 2); for (let i = 0; i < c.length; i++) for (let g = 1; g < 5; g++) for (let j = 1; j < 4; j++) c[i] += h.a[i * 20 + g * 4 + j] / 16; return { c, w: h.w }; }
+/** Frame offset o so that b[t+o] matches a[t], from body motion, plus finger motion when both videos have it (someone sitting still gives the body little to go on). `near` limits the search around a known estimate. */
+export function syncByMotion(a: Track, b: Track, near?: number, ha?: HandTrack, hb?: HandTrack): number {
+  const A = features(a), B = features(b), fa = ha && bends(ha), fb = hb && bends(hb);
   const score = (o: number) => {
-    let s = 0, n = 0;
-    for (let t = 1; t < a.n; t++) { const u = t + o; if (u < 1 || u >= b.n) continue; n++; for (let j = 0; j < D; j++) s += Math.abs(A[t * D + j] - B[u * D + j]) + 4 * Math.abs(A[t * D + j] - A[(t - 1) * D + j] - B[u * D + j] + B[(u - 1) * D + j]); }
-    return n < Math.min(a.n, b.n) * .4 ? Infinity : s / n;
+    let s = 0, n = 0, fs = 0, fn = 0;
+    for (let t = 1; t < a.n; t++) { const u = t + o; if (u < 1 || u >= b.n) continue; n++; if (fa && fb) for (let i = 0; i < 2; i++) if (fa.w[t * 2 + i] && fb.w[u * 2 + i]) { fs += Math.abs(fa.c[t * 2 + i] - fb.c[u * 2 + i]); fn++; } for (let j = 0; j < D; j++) s += Math.abs(A[t * D + j] - B[u * D + j]) + 4 * Math.abs(A[t * D + j] - A[(t - 1) * D + j] - B[u * D + j] + B[(u - 1) * D + j]); }
+    const short = Math.min(a.n, b.n); if (n < short * .4) return Infinity;
+    // when offsets fit about equally well, trust the one where more of the videos overlaps
+    return (s / n + (fn > short * .15 ? fs / fn * 2 : fa && fb ? .6 : 0)) * (1 + .25 * (1 - n / short));
   };
   let best = 0, bs = Infinity;
   const lo = near === undefined ? -a.n : Math.round(near) - 8, hi = near === undefined ? b.n : Math.round(near) + 8; best = Math.round(near ?? 0);

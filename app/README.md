@@ -20,12 +20,20 @@ Phones only allow the camera on HTTPS pages, so the local server makes its own c
 
 MediaPipe's built-in usage reporting to Google is disabled in `tracker.ts` and blocked by the page's security policy.
 
+## Fingers
+*Track fingers* is on for the sitting mode and optional for full body. It needs finger bones: match each knuckle on the Character step (usually automatic) and the joints beyond follow. Live preview runs slower with it on.
+
+- Best within about 2 m, with your hands turned a little sideways. Fingers pointing straight at the camera hide each other; a second camera at an angle fixes most of that.
+- On the rendered test clips, joints are 15 to 20° off on average and fists read as partly open. Photos of real hands read much closer to fully closed. If a fist or grip matters, place a hand pose there.
+- Hidden hands ease into a relaxed pose.
+- *Hand poses* (Clean up) set a grip, fist, point and so on for part of the clip, on tracked or untracked hands. Poses live in `HAND_POSES` in `src/hands.ts`; adding an entry adds it to the menu.
+
 ## Adding a capture mode
 Modes live in `src/modes.ts`. Each is one entry in `MODES`: a base pose plus the parts that follow the performer. The buttons, live view, solver and export pick it up by themselves.
 
     { id: "sit-head", label: "Sitting, head only", pose: "sit", track: ["head"] }
 
-Parts: `hips torso head armL armR handL handR legL legR`. A new base pose is one entry in `POSES`, given as limb directions. Check with `bun tests/modes.ts`.
+Parts: `hips torso head armL armR handL handR legL legR fingersL fingersR`. A new base pose is one entry in `POSES`, given as limb directions. Check with `bun tests/modes.ts`.
 
 ## Limits
 - **Known issue:** with a real phone, the live view can connect but show a blank picture. The flow has only passed with a second desktop browser acting as the phone. Until it is fixed, film on the phone and load the file with Add videos.
@@ -35,7 +43,7 @@ Parts: `hips torso head armL armR handL handR legL legR`. A new base pose is one
 
 ## Code
 `solver/` Rust solver compiled to `src/solver.wasm` (`npm run solver`), `tracker.ts` MediaPipe, `align.ts` syncing, `motion.ts` floor and foot contacts,
-`rig.ts` retargeting and pins, `glb.ts` export, `main.ts` interface. Tests: `node tests/e2e.mjs two|repeat|live|car`, `node tests/solver.mjs`, `bun tests/warp.ts`, `bun tests/fuse.ts`, `node tests/phone.mjs`, `node tests/sit.mjs`
+`rig.ts` retargeting and pins, `glb.ts` export, `main.ts` interface. Tests: `node tests/e2e.mjs two|repeat|live|car`, `node tests/solver.mjs`, `bun tests/warp.ts`, `bun tests/fuse.ts`, `node tests/phone.mjs`, `node tests/sit.mjs`, `node tests/hands.mjs two|one|front|live|poses` (make its clips with `experiments/01-solver/hands.py` and `render.py`)
 (they use videos rendered by `../experiments/01-solver`; character and `car` checks use your own models in `tests/models/`).
 
 Pose models and runtime: MediaPipe (Google). Sample character: Quaternius, CC0.

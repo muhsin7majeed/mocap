@@ -5,11 +5,12 @@ import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.j
 import { I, K, gauss } from "./keypoints";
 import { basis, type Motion } from "./motion";
 import { slotsFor } from "./names";
+import { FINGERS, SIDES, fingerAngles, handAt, handAxes, type Hold, type Side } from "./hands";
 
-export type Slot = "hips" | "neck" | "head" | "chest" | `${"shoulder" | "upperArm" | "lowerArm" | "hand" | "index" | "little" | "upperLeg" | "lowerLeg" | "foot" | "toes"}${"L" | "R"}`;
+export type Slot = "hips" | "neck" | "head" | "chest" | `${"shoulder" | "upperArm" | "lowerArm" | "hand" | "thumb" | "index" | "middle" | "ring" | "little" | "upperLeg" | "lowerLeg" | "foot" | "toes"}${"L" | "R"}`;
 export const SLOTS: { id: Slot; label: string; group: string; need: boolean }[] = [
   { id: "hips", label: "Hips", group: "Body", need: true }, { id: "chest", label: "Chest", group: "Body", need: false }, { id: "neck", label: "Neck", group: "Body", need: false }, { id: "head", label: "Head", group: "Body", need: true },
-  ...(["L", "R"] as const).flatMap(s => ([["shoulder", "Collarbone", false], ["upperArm", "Upper arm", true], ["lowerArm", "Forearm", true], ["hand", "Hand", true], ["index", "Index knuckle", false], ["little", "Little knuckle", false], ["upperLeg", "Thigh", true], ["lowerLeg", "Shin", true], ["foot", "Foot", true], ["toes", "Toes", false]] as const)
+  ...(["L", "R"] as const).flatMap(s => ([["shoulder", "Collarbone", false], ["upperArm", "Upper arm", true], ["lowerArm", "Forearm", true], ["hand", "Hand", true], ["thumb", "Thumb base", false], ["index", "Index knuckle", false], ["middle", "Middle knuckle", false], ["ring", "Ring knuckle", false], ["little", "Little knuckle", false], ["upperLeg", "Thigh", true], ["lowerLeg", "Shin", true], ["foot", "Foot", true], ["toes", "Toes", false]] as const)
     .map(([id, label, need]) => ({ id: `${id}${s}` as Slot, label, group: s === "L" ? "Left side" : "Right side", need })))];
 export type Mapping = Partial<Record<Slot, THREE.Object3D>>;
 export type PinJoint = "handL" | "handR" | "footL" | "footR" | "hips";
@@ -96,7 +97,7 @@ export class Character {
     this.root.quaternion.setFromAxisAngle(up, -Math.atan2(fwd.x, fwd.z)); this.root.updateMatrixWorld(true);
     const hm = P("upperLegL").add(P("upperLegR")).multiplyScalar(.5); this.root.position.x -= hm.x; this.root.position.z -= hm.z; this.root.updateMatrixWorld(true);
     const hipMid = P("upperLegL").add(P("upperLegR")).multiplyScalar(.5), shMid = P("upperArmL").add(P("upperArmR")).multiplyScalar(.5), trunk = shMid.clone().sub(hipMid);
-    const R = { q: new Map<THREE.Object3D, THREE.Quaternion>(), frame: {} as Record<string, THREE.Quaternion>, hipMid, hipOff: P("hips").sub(hipMid), spine: [] as THREE.Object3D[], leg: 0, ankle: 0, hinge: {} as Record<string, THREE.Vector3> };
+    const R = { q: new Map<THREE.Object3D, THREE.Quaternion>(), frame: {} as Record<string, THREE.Quaternion>, hipMid, hipOff: P("hips").sub(hipMid), spine: [] as THREE.Object3D[], leg: 0, ankle: 0, hinge: {} as Record<string, THREE.Vector3>, fingers: { L: this.fingerChains("L"), R: this.fingerChains("R") } };
     for (const b of this.bones) R.q.set(b, b.getWorldQuaternion(new Q));
     const f = (id: string, x: THREE.Vector3, h: THREE.Vector3) => { R.frame[id] = basis(x, h).invert(); }, F = new V(0, 0, 1), Lx = new V(1, 0, 0);
     f("hips", P("upperLegL").sub(P("upperLegR")), trunk); f("chest", P("upperArmL").sub(P("upperArmR")), trunk); f("head", Lx, F);
@@ -111,11 +112,35 @@ export class Character {
     for (let b = (m.neck ?? m.head)!.parent; b && b !== m.hips; b = b.parent) if (this.bones.includes(b)) R.spine.unshift(b);
     return this.rest = R as Rest;
   }
+  /** Only knuckles are matched by hand; the joints beyond them follow from the skeleton. */
+  private fingerChains(side: Side): HandRig | null {
+    const P = (b: THREE.Object3D) => b.getWorldPosition(new V), m = this.map, hand = m[`hand${side}`], first = m[`index${side}`] ?? m[`middle${side}`], last = m[`little${side}`] ?? m[`ring${side}`]; if (!hand || !first || !last || first === last) return null;
+    const ax = handAxes(P(hand), P(first), P(last), side), size = P(hand).distanceTo(P(first)), next = (b: THREE.Object3D) => { const at = P(b), far = (o: THREE.Object3D): THREE.Object3D | null => { let best: THREE.Object3D | null = null, w = -1; for (const c of o.children) { const x = c.type !== "Bone" && !this.bones.includes(c) ? null : P(c).distanceTo(at) > size * .03 ? c : far(c); if (x && (this.weight.get(x) ?? 0) > w) { w = this.weight.get(x) ?? 0; best = x; } } return best; }; return far(b); };
+    const fingers: HandRig["fingers"] = [];
+    FINGERS.forEach((name, i) => {
+      const a = m[`${name}${side}`]; if (!a || !isUnder(a, hand)) return; const b = next(a); if (!b) return; const c = next(b), tip = c && next(c);
+      const u = P(b).sub(P(a)).normalize(), v = c ? P(c).sub(P(b)).normalize() : u.clone(), w = tip ? P(tip).sub(P(c!)).normalize() : null, rest = fingerAngles(i, u, v, w ?? v, ax); if (!w) rest[3] = rest[2] * .7;
+      const curl = i ? new V().crossVectors(u, ax.m) : new V().crossVectors(u, ax.s.clone().negate().addScaledVector(ax.m, .4)); if (curl.lengthSq() < 1e-4) return;
+      fingers.push({ i, bones: c ? [a, b, c] : [a, b], rest, dir: u, curl: curl.normalize() });
+    });
+    return fingers.length ? { ax, fingers } : null;
+  }
+  hasFingers() { if (this.missing().length) return false; const f = this.prepare().fingers; return !!(f.L || f.R); }
+  private poseFingers(side: Side, a: Float32Array, hand: THREE.Quaternion) {
+    const h = this.rest!.fingers[side]; if (!h) return; const { f, s, m } = h.ax, rot = (axis: THREE.Vector3, x: number) => new Q().setFromAxisAngle(axis, x);
+    for (const g of h.fingers) {
+      const t = a.subarray(g.i * 4, g.i * 4 + 4); let q: THREE.Quaternion;
+      if (g.i) q = rot(new V().crossVectors(f, s), t[0] - g.rest[0]).multiply(rot(g.curl, t[1] - g.rest[1]));
+      else { const x = Math.sin(t[0]), y = Math.sin(t[1]), d = s.clone().multiplyScalar(x).addScaledVector(m, y).addScaledVector(f, Math.sqrt(Math.max(.02, 1 - x * x - y * y))).normalize(); q = new Q().setFromUnitVectors(g.dir, d); limit(q, new Q, .85); }
+      this.turn(g.bones[0], q = hand.clone().multiply(q));
+      for (let j = 1; j < g.bones.length; j++) this.turn(g.bones[j], q = q.clone().multiply(rot(g.curl, t[j + 1] - g.rest[j + 1])));
+    }
+  }
   private setWorld(b: THREE.Object3D, w: THREE.Quaternion) { b.parent!.updateWorldMatrix(true, false); b.quaternion.copy(b.parent!.getWorldQuaternion(new Q).invert().multiply(w)); b.updateWorldMatrix(false, false); }
   private turn(b: THREE.Object3D, d: THREE.Quaternion) { this.setWorld(b, d.clone().multiply(this.rest!.q.get(b)!)); }
 
   /** Pose every mapped bone for one frame of a motion. */
-  private pose(m: Motion, t: number, hinges: Hinges, lock: FootLock | null, pins: Pin[], inPlace: boolean, start: THREE.Vector3) {
+  private pose(m: Motion, t: number, hinges: Hinges, lock: FootLock | null, pins: Pin[], inPlace: boolean, start: THREE.Vector3, holds: Hold[] = []) {
     const R = this.prepare(), M = this.map, P = (k: keyof typeof I) => new V().fromArray(m.p, (t * K + I[k]) * 3), k = R.leg / m.leg, D: Record<string, THREE.Quaternion> = {};
     const d = (id: string, x: THREE.Vector3, h: THREE.Vector3) => D[id] = basis(x, h).multiply(R.frame[id]);
     const hipMid = P("hipL").add(P("hipR")).multiplyScalar(.5), shMid = P("shL").add(P("shR")).multiplyScalar(.5), trunk = shMid.clone().sub(hipMid);
@@ -140,7 +165,7 @@ export class Character {
       this.turn(M[`upperArm${s}`]!, du);
       // share half of the wrist's roll with the forearm, as real forearms do
       const ax = la.clone().normalize(), rel = dh.clone().multiply(dl.clone().invert()), roll = 2 * Math.atan2(rel.x * ax.x + rel.y * ax.y + rel.z * ax.z, rel.w), wrap = Math.atan2(Math.sin(roll), Math.cos(roll));
-      this.turn(M[`lowerArm${s}`]!, new Q().setFromAxisAngle(ax, wrap * .5).multiply(dl)); this.turn(M[`hand${s}`]!, dh);
+      this.turn(M[`lowerArm${s}`]!, new Q().setFromAxisAngle(ax, wrap * .5).multiply(dl)); this.turn(M[`hand${s}`]!, dh); const fa = handAt(m.fingers, holds, s, t, pinWeight); if (fa) this.poseFingers(s, fa, dh);
       const ul = P(`kn${s}`).sub(P(`hip${s}`)), ll = P(`an${s}`).sub(P(`kn${s}`)), hl = hinges("leg" + s, t, ul, ll, R.hinge["leg" + s].clone().applyQuaternion(D.hips));
       this.turn(M[`upperLeg${s}`]!, d("upperLeg" + s, ul, hl)); this.turn(M[`lowerLeg${s}`]!, d("lowerLeg" + s, ll, hl));
       const dir = P(`toe${s}`).sub(P(`heel${s}`)).normalize(), f = feetAt[s]; dir.y *= 1 - f.c; const df = d("foot" + s, dir, hl.clone().setY(hl.y * (1 - f.c)));
@@ -156,8 +181,8 @@ export class Character {
     this.pose(m, 0, hold, m.held ? footLock(m) : null, [], true, new V);
   }
   /** Bake a whole motion to bone rotations. Returns how far each pin is out of reach, in metres. */
-  bake(m: Motion, o: { pins: Pin[]; lockFeet: boolean; inPlace: boolean; from: number; to: number }): { baked: Baked; short: Map<number, number> } {
-    const R = this.prepare(), n = o.to - o.from + 1, used = [...new Set([this.map.hips!, ...R.spine, ...Object.values(this.map).filter(Boolean) as THREE.Object3D[]])].filter(b => ![this.map.indexL, this.map.indexR, this.map.littleL, this.map.littleR, this.map.toesL, this.map.toesR].includes(b));
+  bake(m: Motion, o: { pins: Pin[]; holds?: Hold[]; lockFeet: boolean; inPlace: boolean; from: number; to: number }): { baked: Baked; short: Map<number, number> } {
+    const R = this.prepare(), n = o.to - o.from + 1, holds = o.holds ?? [], moving = SIDES.filter(s => m.fingers?.[s] || holds.some(h => h.side === s)), used = [...new Set([...[...new Set([this.map.hips!, ...R.spine, ...Object.values(this.map).filter(Boolean) as THREE.Object3D[]])].filter(b => ![this.map.indexL, this.map.indexR, this.map.littleL, this.map.littleR, this.map.toesL, this.map.toesR].includes(b) && !["thumb", "middle", "ring"].some(x => sides.some(s => this.map[`${x}${s}` as Slot] === b))), ...moving.flatMap(s => R.fingers[s]?.fingers.flatMap(f => f.bones) ?? [])])];
     const out: Baked = { n, bones: used, q: new Float32Array(n * used.length * 4), hips: new Float32Array(n * 3) }, short = new Map<number, number>();
     // elbow and knee axes are only visible while bent, so let bent frames inform straight ones
     const cache = new Map<string, Float32Array>(), rests = new Map<string, THREE.Vector3>();
@@ -170,7 +195,7 @@ export class Character {
     const lock = o.lockFeet || m.held ? footLock(m) : null, start = new V().fromArray(m.p, I.hipL * 3).add(new V().fromArray(m.p, I.hipR * 3)).multiplyScalar(.5);
     this.reset();
     for (let i = 0; i < n; i++) {
-      this.pose(m, o.from + i, hinges, lock, o.pins, o.inPlace, start);
+      this.pose(m, o.from + i, hinges, lock, o.pins, o.inPlace, start, holds);
       used.forEach((b, j) => { const q = b.quaternion, a = (i * used.length + j) * 4; if (i) { const p = a - used.length * 4; if (q.x * out.q[p] + q.y * out.q[p + 1] + q.z * out.q[p + 2] + q.w * out.q[p + 3] < 0) q.set(-q.x, -q.y, -q.z, -q.w); } q.toArray(out.q, a); });
       this.map.hips!.position.toArray(out.hips, i * 3);
       for (const p of o.pins) if (pinWeight(p, o.from + i) > .999) short.set(p.id, Math.max(short.get(p.id) ?? 0, this.map[p.joint]!.getWorldPosition(new V).distanceTo(p.at)));
@@ -184,7 +209,9 @@ export class Character {
   }
   bindOf(b: THREE.Object3D) { return this.bind.get(b)!; }
 }
-interface Rest { q: Map<THREE.Object3D, THREE.Quaternion>; frame: Record<string, THREE.Quaternion>; hipMid: THREE.Vector3; hipOff: THREE.Vector3; spine: THREE.Object3D[]; leg: number; ankle: number; hinge: Record<string, THREE.Vector3> }
+interface Rest { q: Map<THREE.Object3D, THREE.Quaternion>; frame: Record<string, THREE.Quaternion>; hipMid: THREE.Vector3; hipOff: THREE.Vector3; spine: THREE.Object3D[]; leg: number; ankle: number; hinge: Record<string, THREE.Vector3>; fingers: Record<Side, HandRig | null> }
+/** Finger bones with their resting angles and the axes they turn about, all in the resting pose. */
+interface HandRig { ax: ReturnType<typeof handAxes>; fingers: { i: number; bones: THREE.Object3D[]; rest: number[]; dir: THREE.Vector3; curl: THREE.Vector3 }[] }
 type Hinges = (id: string, t: number, upper: THREE.Vector3, lower: THREE.Vector3, rest: THREE.Vector3) => THREE.Vector3;
 type FootLock = Record<"L" | "R", { p: Float32Array; w: Float32Array }>;
 const isUnder = (o: THREE.Object3D, a: THREE.Object3D) => { for (let p = o.parent; p; p = p.parent) if (p === a) return true; return false; };
@@ -192,7 +219,7 @@ const perp = (h: THREE.Vector3, a: THREE.Vector3) => { const x = a.clone().norma
 const bend = (a: THREE.Vector3, b: THREE.Vector3, rest: THREE.Vector3) => perp(new V().crossVectors(a.clone().normalize(), b.clone().normalize()).addScaledVector(perp(rest, a), .18), a);
 function limit(q: THREE.Quaternion, ref: THREE.Quaternion, max: number) { const a = q.angleTo(ref); if (a > max) q.copy(ref.clone().slerp(q, max / a)); }
 const ease = (x: number) => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
-export const pinWeight = (p: Pin, t: number) => t < p.from ? ease(1 - (p.from - t) / (p.ease + 1)) : t > p.to ? ease(1 - (t - p.to) / (p.ease + 1)) : 1;
+export const pinWeight = (p: { from: number; to: number; ease: number }, t: number) => t < p.from ? ease(1 - (p.from - t) / (p.ease + 1)) : t > p.to ? ease(1 - (t - p.to) / (p.ease + 1)) : 1;
 function footLock(m: Motion): FootLock {
   const out = {} as FootLock;
   for (const s of sides) {

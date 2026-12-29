@@ -1,8 +1,9 @@
 import { Matrix4, Quaternion, Vector3 } from "three";
 import { FPS, I, K, gauss, median } from "./keypoints";
+import type { Fingers } from "./hands";
 export interface Contact { side: "L" | "R"; from: number; to: number }
 /** Captured motion in a y-up world, metres, floor at 0, starting at the origin and facing +z. */
-export interface Motion { n: number; p: Float32Array; ankle: number; leg: number; feet: Contact[]; /** legs come from a base pose, so feet stay planted whatever the settings */ held?: boolean }
+export interface Motion { n: number; p: Float32Array; ankle: number; leg: number; feet: Contact[]; /** legs come from a base pose, so feet stay planted whatever the settings */ held?: boolean; /** finger angles, when fingers are tracked */ fingers?: Fingers }
 const v = (a: Float32Array, t: number, k: number, o = new Vector3()) => o.fromArray(a, (t * K + k) * 3);
 const mid = (a: Float32Array, t: number, i: number, j: number) => v(a, t, i).add(v(a, t, j)).multiplyScalar(.5);
 

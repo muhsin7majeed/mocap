@@ -6,10 +6,11 @@ import { basis, type Motion } from "./motion";
  * To add one, add an entry to MODES (and to POSES if it needs a new base pose). Nothing else has to change:
  * the interface, live preview, solver and export all read from these tables.
  */
-export type Part = "hips" | "torso" | "head" | "armL" | "armR" | "handL" | "handR" | "legL" | "legR";
+export type Part = "hips" | "torso" | "head" | "armL" | "armR" | "handL" | "handR" | "legL" | "legR" | "fingersL" | "fingersR";
 export const PARTS: Record<Part, KP[]> = {
   hips: ["hipL", "hipR"], torso: ["shL", "shR"], head: ["nose", "earL", "earR"], armL: ["elL", "wrL"], armR: ["elR", "wrR"], handL: ["ixL", "pkL"], handR: ["ixR", "pkR"],
   legL: ["knL", "anL", "toeL", "heelL"], legR: ["knR", "anR", "toeR", "heelR"],
+  fingersL: [], fingersR: [], // from the hand model, not from body points
 };
 type Dir = [out: number, up: number, forward: number];
 /** Limb directions; `out` points away from the body on each side. */
@@ -22,11 +23,11 @@ export interface Mode { id: string; label: string; pose: keyof typeof POSES; tra
 const UPPER: Part[] = ["torso", "head", "armL", "armR", "handL", "handR"];
 export const MODES: Mode[] = [
   { id: "full", label: "Full body", pose: "stand", track: ["hips", ...UPPER, "legL", "legR"] },
-  { id: "sit-upper", label: "Sitting, upper body", pose: "sit", track: UPPER, tip: "The legs stay seated. Keep your head, elbows and hands in view, and start by sitting up straight, facing the way your character should face." },
+  { id: "sit-upper", label: "Sitting, upper body", pose: "sit", track: [...UPPER, "fingersL", "fingersR"], tip: "The legs stay seated. Keep your head, elbows and hands in view, and start by sitting up straight, facing the way your character should face." },
 ];
 export const modeById = (id: string) => MODES.find(m => m.id === id) ?? MODES[0];
 export const tracks = (m: Mode, p: Part) => m.track.includes(p);
-export const isFull = (m: Mode) => m.track.length === Object.keys(PARTS).length;
+export const isFull = (m: Mode) => (Object.keys(PARTS) as Part[]).every(p => !PARTS[p].length || m.track.includes(p));
 /** With the hips held, "straight" has to be learned from the performer; see Neutral. */
 export const needsNeutral = (m: Mode) => !tracks(m, "hips");
 const TRACKED = new Map(MODES.map(m => [m.id, new Set(m.track.flatMap(p => PARTS[p].map(k => I[k])))]));
