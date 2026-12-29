@@ -7,6 +7,7 @@ import { liveMotion, smoothMotion, toMotion, type Motion } from "./motion";
 import { Character, SLOTS, type Baked, type Mapping, type Pin, type PinJoint, type Slot } from "./rig";
 import { exportGLB } from "./glb";
 import { Viewport } from "./viewport";
+import { MODES, Neutral, applyMode, modeById, needsNeutral, trackedPoints } from "./modes";
 import { Phone } from "./phone";
 import { Fuser } from "./fuse";
 import type { SolveDone } from "./solve.worker";
@@ -26,7 +27,7 @@ let step: Step = "character", char: Character | null = null, pick: Slot | null =
 let motion: Motion | null = null, joints: Float32Array | null = null, cams: Float64Array | null = null, quality = new Float32Array(0), baked: Baked | null = null, short = new Map<number, number>();
 let t = 0, playing = false, range = { from: 0, to: 0 }, busy: { label: string; f: number; stop?: AbortController } | null = null;
 let pins: Pin[] = [], onPin: number | null = null, propOn: THREE.Object3D | null = null, showSolved = true;
-const opt = { height: 170, leg: 0, smooth: 1, pitch: 0, roll: 0, head: 0, lockFeet: true, inPlace: false, clip: "Take 1", keepMesh: true, keepClips: true, origin: false, wait: 5, length: 10 };
+const opt = { mode: "full", neutral: 0, height: 170, leg: 0, smooth: 1, pitch: 0, roll: 0, head: 0, lockFeet: true, inPlace: false, clip: "Take 1", keepMesh: true, keepClips: true, origin: false, wait: 5, length: 10 };
 try { Object.assign(opt, JSON.parse(localStorage.getItem("mocap:body") ?? "{}")); } catch { /* storage unavailable */ }
 const legM = () => (opt.leg || opt.height * .491) / 100;
 
@@ -87,12 +88,20 @@ async function live() {
     const m = models[id]; if (!m) { if (!loading.has(id)) { loading.add(id); loadModel("full", id).then(x => { models[id] = x; }, fail); } return; }
     last[id] = v.currentTime; const now = performance.now(), r = detect(m, v); paint(id === "web" ? camCanvas! : phoneCanvas, v, r?.uv ?? null, r?.conf ?? null, null); seen[id] = r ? { ...r, at: now } : null;
     if (!char || char.missing().length) return; const a = seen.web && now - seen.web.at < 400 ? seen.web : null, b = seen.phone && now - seen.phone.at < 400 ? seen.phone : null; if (!a && !b) return;
-    const p = a && b ? fuser.add(a.m3d, a.conf, b.m3d, b.conf) : (a ?? b)!.m3d; char.poseLive(liveMotion(steady(p, now), legM()));
+    const p = a && b ? fuser.add(a.m3d, a.conf, b.m3d, b.conf) : (a ?? b)!.m3d; const mode = modeById(opt.mode), m1 = liveMotion(steady(p, now), legM());
+    if (needsNeutral(mode) && !neutral.ready) neutral.add(m1.p); char.poseLive(applyMode(m1, mode, neutral));
     const g = $("#angle"); if (g) g.textContent = !a || !b ? "Waiting for both cameras to see you." : fuser.seen < 30 ? "Learning the camera angle…" : angleText(fuser.angle);
   }; loop();
 }
 const angleText = (d: number) => `Cameras are about ${Math.round(d / 5) * 5}° apart. ${d < 40 ? "Move them further apart for better depth." : d > 125 ? "Bring them closer, to 60 to 90°." : "Good."}`;
 const phone = new Phone(() => { if (phone.state === "live") void live(); else { fuser = new Fuser; seen.phone = null; } if (step === "capture" && !busy) draw(); }, (f, session, startedAt) => { void addViews([f], { session, startedAt }); }, () => say("The phone's video didn't arrive. Check the phone's screen.", true));
+let neutral = new Neutral;
+function setMode(id: string) { opt.mode = id; neutral = new Neutral; saveBody(); if (!recording() && !counting) char?.reset(); if (joints) resolve().catch(fail); draw(); }
+/** Buttons come straight from the MODES table. */
+function modePicker() {
+  const m = modeById(opt.mode); return el("div", { class: "stack" }, el("div", { class: "row", role: "group", "aria-label": "What to capture" }, ...MODES.map(x => el("button", { "aria-pressed": x === m, disabled: !!busy, onclick: () => { if (x !== m) setMode(x.id); } }, x.label)),
+    needsNeutral(m) && step === "capture" && (stream || phone.state === "live") ? el("button", { class: "link", onclick: () => { neutral = new Neutral; say("Sit up straight and face forward."); } }, "Recentre") : null, needsNeutral(m) && step === "clean" ? el("button", { class: "link", onclick: () => { opt.neutral = Math.round(t); remotion(); } }, "I'm sitting straight in this frame") : null), m.tip && step === "capture" ? el("p", { class: "soft" }, m.tip) : null);
+}
 let slowTimer = 0, slow = false;
 async function connectPhone(ip?: string) { slow = false; await phone.open(ip); clearTimeout(slowTimer); slowTimer = window.setTimeout(() => { if (phone.state === "waiting") { slow = true; if (step === "capture" && !busy) draw(); } }, 12000); }
 function phoneCard() {
@@ -108,7 +117,7 @@ function steady(x: Float32Array, now: number) {
   const dt = Math.max(.005, (now - s.at) / 1000), al = (fc: number) => 1 / (1 + 1 / (2 * Math.PI * fc * dt)); s.at = now;
   for (let i = 0; i < x.length; i++) { s.dx[i] += al(1) * ((x[i] - s.x[i]) / dt - s.dx[i]); s.x[i] += al(1.4 + 2.2 * Math.abs(s.dx[i])) * (x[i] - s.x[i]); } return s.x;
 }
-function stopCamera() { counting = 0; $("#count").hidden = true; if (rec?.state === "recording") rec.stop(); stream?.getTracks().forEach(x => x.stop()); stream = null; camVideo = null; liveState = null; seen.web = null; fuser = new Fuser; char?.reset(); }
+function stopCamera() { counting = 0; $("#count").hidden = true; if (rec?.state === "recording") rec.stop(); stream?.getTracks().forEach(x => x.stop()); stream = null; camVideo = null; liveState = null; neutral = new Neutral; seen.web = null; fuser = new Fuser; char?.reset(); }
 let actx: AudioContext | null = null;
 function beep(f: number, d: number) { actx ??= new AudioContext; const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = f; g.gain.setValueAtTime(.35, actx.currentTime); g.gain.exponentialRampToValueAtTime(.001, actx.currentTime + d); o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime + d); }
 let session = "", phoneOnly = false;
@@ -149,16 +158,16 @@ function captureStep() {
       el("button", { class: "link push", disabled: recording(), onclick: () => { stopCamera(); draw(); } }, "Turn off")))
     : null, phoneCard(), stream && phone.state === "live" ? el("p", { id: "angle", class: "soft" }, "Waiting for both cameras to see you.") : null, controls,
     el("div", { class: "row" }, stream ? null : el("button", { class: n || anyCam ? "" : "main", disabled: waiting || recording(), onclick: () => startCamera().catch(fail) }, "Use webcam"), phone.info ? null : el("button", { disabled: waiting || recording(), onclick: () => connectPhone().catch(fail) }, "Connect phone"), fileButton("Add videos", "video/*", f => void addViews(f), false, true)),
-    n || anyCam ? null : el("p", { class: "soft" }, "Your character copies you live. For the best result use the webcam and your phone together, 60 to 90 degrees apart, with your whole body in both views."));
+    n || anyCam || needsNeutral(modeById(opt.mode)) ? null : el("p", { class: "soft" }, "Your character copies you live. For the best result use the webcam and your phone together, 60 to 90 degrees apart, with your whole body in both views."));
   const cards = views.map((v, i) => el("div", { class: "view" }, el("div", { class: "bar" }, el("b", { title: v.name }, v.name), el("small", {}, `${v.video.duration.toFixed(1)} s`),
     i === 0 ? el("small", {}, n > 1 ? "Main view" : "") : el("select", { "aria-label": `How ${v.name} was filmed`, disabled: waiting, onchange: (e: Event) => { v.role = (e.target as HTMLSelectElement).value as View["role"]; v.sync = undefined; clearMotion(); draw(); } }, el("option", { value: "same", selected: v.role === "same" }, "Same moment, other angle"), el("option", { value: "repeat", selected: v.role === "repeat" }, "Repeated performance")),
     el("button", { class: "link push", disabled: waiting, onclick: () => removeView(v) }, "Remove"))));
-  return [el("h2", {}, "Capture the motion"), camBlock, n ? el("div", { class: "stack" }, ...cards) : null,
+  return [el("h2", {}, "Capture the motion"), modePicker(), camBlock, n ? el("div", { class: "stack" }, ...cards) : null,
     n ? el("section", { class: "block" }, el("div", { class: "row" }, num("Your height (cm)", opt.height, 100, 230, v => { opt.height = v; saveBody(); }), num("Hip to ankle (cm, optional)", opt.leg || "", 40, 130, v => { opt.leg = v; saveBody(); })),
       busy ? el("div", { class: "stack" }, el("p", { id: "busytext" }, busy.label), el("progress", { id: "busybar", max: 1, value: busy.f }), busy.stop ? el("button", { onclick: () => busy?.stop?.abort() }, "Stop") : null)
         : el("div", { class: "row" }, el("button", { class: "main", disabled: !char || !!char.missing().length || recording() || phone.receiving, onclick: () => build().catch(fail) }, phone.receiving ? "Receiving phone video…" : motion ? "Build again" : "Build motion"), motion ? el("button", { onclick: () => go("clean") }, "Go to clean up") : null)) : null];
 }
-const saveBody = () => { try { localStorage.setItem("mocap:body", JSON.stringify({ height: opt.height, leg: opt.leg })); } catch { /* storage unavailable */ } };
+const saveBody = () => { try { localStorage.setItem("mocap:body", JSON.stringify({ height: opt.height, leg: opt.leg, mode: opt.mode })); } catch { /* storage unavailable */ } };
 const select = (label: string, val: number, opts: [number, string][], fn: (v: number) => void) => el("select", { "aria-label": label, onchange: (e: Event) => fn(+(e.target as HTMLSelectElement).value) }, ...opts.map(([v, s]) => el("option", { value: v, selected: v === val }, s)));
 const num = (label: string, val: number | string, min: number, max: number, fn: (v: number) => void) => el("label", { class: "field" }, label, el("input", { type: "number", min, max, value: String(val), onchange: (e: Event) => { const i = e.target as HTMLInputElement, x = parseFloat(i.value); fn(Number.isFinite(x) ? Math.min(max, Math.max(min, x)) : 0); } }));
 function setBusy(label: string | null, f = 0, stop?: AbortController) { const was = busy; busy = label ? { label, f, stop } : null; const b = $<HTMLProgressElement>("#busybar"); if (was && busy && b) { b.value = f; $("#busytext").textContent = label; } else draw(); }
@@ -184,14 +193,16 @@ async function build() {
     const ref = views[0];
     for (const v of views.slice(1)) if (v.role === "same" && !v.sync) { setBusy(`Lining up ${v.name}`, .5); const near = ref.session && ref.session === v.session ? (ref.startedAt! - v.startedAt!) / 1000 * FPS : undefined; let s = await syncByAudio(ref.blob, v.blob); if (s !== null && near !== undefined && Math.abs(s - near) > 12) s = null;
       if (s === null && near !== undefined) { v.sync = { frames: syncByMotion(ref.track!, v.track!, near), how: "clock" }; continue; } v.sync = s !== null ? { frames: s, how: "sound" } : { frames: syncByMotion(ref.track!, v.track!), how: "movement" }; }
-    await resolve(true); range = { from: 0, to: motion!.n - 1 }; t = 0; $("#timeline").hidden = false; setBusy(null); go("clean");
+    opt.neutral = 0; await resolve(true); range = { from: 0, to: motion!.n - 1 }; t = 0; $("#timeline").hidden = false; setBusy(null); go("clean");
   } finally { setBusy(null); }
 }
 async function resolve(first = false) {
   const ref = views[0].track!, n = ref.n; setBusy("Building the 3D motion", .05);
   try {
     for (const [i, v] of views.entries()) { if (i === 0) v.map = Float32Array.from({ length: n }, (_, f) => f); else if (v.role === "same") v.map = Float32Array.from({ length: n }, (_, f) => f + v.sync!.frames + v.nudge); else if (first || !v.map) v.map = warp(ref, v.track!); v.obs = applyEdits(resample(v.track!, v.map), v.edits); }
-    const run = async () => { const d = await solve(views.map(v => v.obs!), views.map((v, i) => i && v.role === "repeat" ? 25 : 10), legM(), f => setBusy("Building the 3D motion", f)); joints = d.joints; cams = d.cams; };
+    // parts this mode ignores shouldn't pull on the solution; the hips stay, because the torso is measured from them
+    const use = trackedPoints(modeById(opt.mode)), mute = () => { for (const v of views) for (let i = 0; i < v.obs!.conf.length; i++) { const k = i % K; if (!use.has(k) && k !== I.hipL && k !== I.hipR) v.obs!.conf[i] = Math.min(v.obs!.conf[i], .05); } };
+    const run = async () => { mute(); const d = await solve(views.map(v => v.obs!), views.map((v, i) => i && v.role === "repeat" ? 25 : 10), legM(), f => setBusy("Building the 3D motion", f)); joints = d.joints; cams = d.cams; };
     await run();
     if (first && views.some((v, i) => i && v.role === "repeat")) for (let pass = 0; pass < 2; pass++) { views.forEach((v, i) => { if (i && v.role === "repeat") { v.map = refine(v, i); v.obs = applyEdits(resample(v.track!, v.map), v.edits); } }); await run(); }
     measure(); remotion();
@@ -211,10 +222,10 @@ function refine(v: View, i: number) {
 }
 /** Share of body joints per frame that no camera saw well, or where the cameras disagree. */
 function measure() {
-  const n = views[0].track!.n, ks = NAMES.map((s, k) => /^(sh|el|wr|hip|kn|an)/.test(s) ? k : -1).filter(k => k >= 0); quality = new Float32Array(n);
+  const n = views[0].track!.n, ks = NAMES.map((s, k) => /^(sh|el|wr|hip|kn|an)/.test(s) ? k : -1).filter(k => k >= 0 && trackedPoints(modeById(opt.mode)).has(k)); quality = new Float32Array(n);
   for (let f = 0; f < n; f++) { let bad = 0; for (const k of ks) { let seen = 0, err = 0; views.forEach((v, i) => { const c = Math.min(1, v.obs!.conf[f * K + k]); seen = Math.max(seen, c); if (c > .6 && !(i && v.role === "repeat")) { const [x, y] = project(i, f, k); err = Math.max(err, Math.hypot(x - v.obs!.uv[(f * K + k) * 2], y - v.obs!.uv[(f * K + k) * 2 + 1])); } }); if (seen < .5 || err > 40) bad++; } quality[f] = bad / ks.length; }
 }
-function remotion() { if (!joints) return; motion = toMotion(joints, { pitch: opt.pitch * Math.PI / 180, roll: opt.roll * Math.PI / 180 }); motion = smoothMotion(motion, opt.smooth); rebake(); }
+function remotion() { if (!joints) return; motion = toMotion(joints, { pitch: opt.pitch * Math.PI / 180, roll: opt.roll * Math.PI / 180 }); { const mode = modeById(opt.mode); motion = applyMode(motion, mode, needsNeutral(mode) ? Neutral.around(motion, opt.neutral) : null); } motion = smoothMotion(motion, opt.smooth); rebake(); }
 function rebake() { if (!motion || !char || char.missing().length) return; const r = char.bake(motion, { pins, lockFeet: opt.lockFeet, inPlace: opt.inPlace, from: 0, to: motion.n - 1 }); baked = r.baked; short = r.short; char.show(baked, t); strip(); }
 
 // ---------- clean up ----------
@@ -248,7 +259,7 @@ function cleanStep() {
         el("div", { class: "row" }, el("button", { "aria-pressed": p.id === onPin, onclick: () => { onPin = onPin === p.id ? null : p.id; propOn = null; draw(); } }, "Move target"), el("button", { onclick: () => { p.from = Math.min(Math.round(t), p.to); rebake(); draw(); } }, "Start here"), el("button", { onclick: () => { p.to = Math.max(Math.round(t), p.from); rebake(); draw(); } }, "End here"), vp.props.children.length ? el("button", { onclick: () => { hint("Click the spot on the prop."); vp.onSurface = q => { p.at.copy(q); vp.onSurface = null; hint(null); rebake(); draw(); }; } }, "Pick on prop") : null))),
       el("h3", {}, "Props"), el("div", { class: "row" }, fileButton("Add a prop (.glb)", ".glb", f => addProp(f[0]).catch(fail)), el("small", {}, "For placing pins. Not exported.")),
       ...vp.props.children.map(o => el("div", { class: `pin${o === propOn ? " on" : ""}` }, el("div", { class: "row" }, el("b", {}, o.name), el("button", { class: "link push", onclick: () => { if (propOn === o) propOn = null; vp.props.remove(o); draw(); } }, "Remove")), el("div", { class: "row" }, ...(["translate", "rotate"] as const).map(m => el("button", { "aria-pressed": propOn === o && vp.gizmo.mode === m, onclick: () => { propOn = o; onPin = null; vp.gizmo.setMode(m); draw(); } }, m === "translate" ? "Move" : "Turn")), num("Size (%)", Math.round(o.scale.x * 100), 1, 10000, v => { o.scale.setScalar((v || 100) / 100); }))))),
-    el("section", { class: "block" }, el("h3", {}, "Motion"), slider("Smoothing", opt.smooth, 0, 4, .5, "", v => { opt.smooth = v; remotion(); }), check("Keep planted feet still", opt.lockFeet, v => { opt.lockFeet = v; rebake(); }), check("Stay in one place", opt.inPlace, v => { opt.inPlace = v; rebake(); }),
+    el("section", { class: "block" }, el("h3", {}, "Motion"), modePicker(), slider("Smoothing", opt.smooth, 0, 4, .5, "", v => { opt.smooth = v; remotion(); }), check("Keep planted feet still", opt.lockFeet, v => { opt.lockFeet = v; rebake(); }), check("Stay in one place", opt.inPlace, v => { opt.inPlace = v; rebake(); }),
       slider("Head up or down", opt.head, -30, 30, 1, "°", v => { opt.head = v; char!.headTilt = v * Math.PI / 180; rebake(); }), slider("Lean forward or back", opt.pitch, -20, 20, .5, "°", v => { opt.pitch = v; remotion(); }), slider("Lean left or right", opt.roll, -20, 20, .5, "°", v => { opt.roll = v; remotion(); }))];
 }
 async function addProp(f: File) { const g = await new GLTFLoader().parseAsync(await f.arrayBuffer(), ""), o = new THREE.Group; o.add(g.scene); o.name = f.name; const b = new THREE.Box3().setFromObject(o), s = b.getSize(new THREE.Vector3), m = Math.max(s.x, s.y, s.z); g.scene.position.y -= b.min.y; if (m > 30) o.scale.setScalar(m > 1000 ? .001 : .01); o.position.set(1.2, 0, 0); vp.props.add(o); propOn = o; onPin = null; vp.gizmo.setMode("translate"); draw(); }

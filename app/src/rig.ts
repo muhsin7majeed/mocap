@@ -153,7 +153,7 @@ export class Character {
   }
   poseLive(m: Motion) {
     const hold = (id: string, _t: number, a: THREE.Vector3, b: THREE.Vector3, rest: THREE.Vector3) => { const h = bend(a, b, rest), p = this.live.get(id); if (p) h.lerp(p, .7).normalize(); this.live.set(id, h.clone()); return h; };
-    this.pose(m, 0, hold, null, [], true, new V);
+    this.pose(m, 0, hold, m.held ? footLock(m) : null, [], true, new V);
   }
   /** Bake a whole motion to bone rotations. Returns how far each pin is out of reach, in metres. */
   bake(m: Motion, o: { pins: Pin[]; lockFeet: boolean; inPlace: boolean; from: number; to: number }): { baked: Baked; short: Map<number, number> } {
@@ -167,7 +167,7 @@ export class Character {
         for (let u = 0; u < m.n; u++) { const A = g(u, y).sub(g(u, x)).normalize(), B = g(u, z).sub(g(u, y)).normalize(); new V().crossVectors(A, B).toArray(raw, u * 3); } c = gauss(raw, 3, 3); cache.set(id, c); rests.set(id, rest.clone()); }
       const h = new V().fromArray(c, t * 3), r = perp(rest, a); if (h.dot(r) < 0 && h.length() < .35) h.multiplyScalar(.2); return perp(h.addScaledVector(r, .18), a);
     };
-    const lock = o.lockFeet ? footLock(m) : null, start = new V().fromArray(m.p, I.hipL * 3).add(new V().fromArray(m.p, I.hipR * 3)).multiplyScalar(.5);
+    const lock = o.lockFeet || m.held ? footLock(m) : null, start = new V().fromArray(m.p, I.hipL * 3).add(new V().fromArray(m.p, I.hipR * 3)).multiplyScalar(.5);
     this.reset();
     for (let i = 0; i < n; i++) {
       this.pose(m, o.from + i, hinges, lock, o.pins, o.inPlace, start);

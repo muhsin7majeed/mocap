@@ -11,4 +11,4 @@ Motion capture for game characters, in the browser. Film yourself with a webcam 
 
 **Status:** early. About 3.5 cm average joint error with two cameras on rendered test clips; not yet measured on real people. The phone-as-live-camera link has a [known issue](app/README.md#limits).
 
-Includes MediaPipe's runtime and pose models (Google, Apache 2.0), Draco decoders (Google, Apache 2.0) and a sample character by Quaternius (CC0).
+MIT licensed. Third-party parts keep their own licences: MediaPipe's runtime and pose models (Google, Apache 2.0), Draco decoders (Google, Apache 2.0) and a sample character by Quaternius (CC0).
