@@ -1,0 +1,36 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>Mocap camera</title>
+<style>
+:root{color-scheme:dark;font:17px/1.4 system-ui,sans-serif}*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;height:100dvh;background:#11171a;color:#fff;overflow:hidden}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain}
+#bar{position:fixed;left:0;right:0;bottom:0;padding:14px max(16px,env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));display:flex;gap:12px;align-items:center;background:#11171ad9}#msg{flex:1;min-width:0}
+button{font:inherit;min-height:48px;padding:8px 18px;border-radius:8px;border:1px solid #7f8d94;background:#26323a;color:#fff}#go{background:#fff;color:#11171a;border-color:#fff;font-weight:600}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:16px;padding:28px;max-width:520px;margin:auto}h1{font-size:24px;margin:0}p{margin:0}
+#count{position:fixed;inset:0;display:grid;place-items:center;font-size:45vmin;font-weight:700;text-shadow:0 0 24px #000}body.rec::after{content:"";position:fixed;inset:0;border:8px solid #e0392f;pointer-events:none}
+</style></head><body>
+<video id="v" muted playsinline autoplay></video><div id="count" hidden></div>
+<div id="start"><h1>Use this phone as a camera</h1><p>Prop it up sideways, 60 to 90 degrees around from the laptop, with your whole body in view.</p><button id="go">Start camera</button><p id="err" role="alert"></p></div>
+<div id="bar" hidden><span id="msg" role="status">Connecting…</span><button id="flip">Flip camera</button></div>
+<script>
+const $=i=>document.getElementById(i),base=location.pathname.replace(/\/?$/,"/"),say=m=>fetch(base+"say",{method:"POST",body:JSON.stringify(m)}).catch(()=>{});
+let stream,pc,rec,face="environment",offset=0,es,ice=[],lock,busy=false,desk=false,session="";const msg=t=>$("msg").textContent=t;
+async function clock(){let best=1e9;for(let i=0;i<8;i++){const a=Date.now(),t=performance.now(),{now}=await(await fetch(base+"now")).json(),d=performance.now()-t;if(d<best){best=d;offset=now-(a+d/2)}}}
+async function camera(){stream?.getTracks().forEach(t=>t.stop());const video={facingMode:{ideal:face},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},audio={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+ stream=await navigator.mediaDevices.getUserMedia({video,audio}).catch(e=>{if(e.name==="NotFoundError"||e.name==="NotAllowedError")return navigator.mediaDevices.getUserMedia({video});throw e});$("v").srcObject=stream;await $("v").play().catch(()=>{})}
+async function call(){pc?.close();ice=[];const p=pc=new RTCPeerConnection({iceServers:[]});p.onicecandidate=e=>{if(e.candidate)say({type:"ice",c:e.candidate})};
+ p.onconnectionstatechange=()=>{if(p!==pc)return;if(p.connectionState==="connected"&&!busy)msg("Connected. Control recording from the laptop.");if(p.connectionState==="failed"){msg("Live view dropped. Reconnecting…");setTimeout(()=>p===pc&&desk&&call(),1000)}};
+ const s=p.addTransceiver(stream.getVideoTracks()[0],{direction:"sendonly",streams:[stream]}).sender;const q=s.getParameters();if(q.encodings?.[0]){q.encodings[0].maxBitrate=4e6;q.degradationPreference="maintain-framerate";s.setParameters(q).catch(()=>{})}
+ await p.setLocalDescription();say({type:"offer",sdp:p.localDescription})}
+function listen(){es=new EventSource(base+"events");es.onerror=()=>{if(!busy)msg("Lost the laptop. Retrying…")};es.onmessage=async e=>{const m=JSON.parse(e.data);try{
+ if(m.type==="here"){desk=true;clock().catch(()=>{});if(!rec)await call()}else if(m.type==="gone"){desk=false;if(rec)stop();if(!busy)msg("The app isn't open on the laptop.")}else if(m.type==="replaced"){es.close();stop();pc?.close();msg("Another phone took over. Scan again to use this one.")}
+ else if(m.type==="answer"){await pc.setRemoteDescription(m.sdp);for(const c of ice)await pc.addIceCandidate(c);ice=[]}else if(m.type==="ice"){if(pc?.remoteDescription)await pc.addIceCandidate(m.c);else ice.push(m.c)}
+ else if(m.type==="count"){$("count").hidden=!m.n;$("count").textContent=m.n||""}else if(m.type==="start")record(m.session);else if(m.type==="stop")stop()}catch(x){console.error(x)}}}
+function record(id){$("count").hidden=true;if(rec)return;session=id;const type=["video/webm;codecs=vp9,opus","video/webm;codecs=vp8,opus","video/webm","video/mp4"].find(t=>MediaRecorder.isTypeSupported(t)),parts=[];let at=0;
+ const r=rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:1e7});r.onstart=()=>{at=Date.now()+offset;say({type:"recording"})};r.ondataavailable=e=>e.data.size&&parts.push(e.data);
+ r.onstop=()=>{rec=null;busy=true;document.body.classList.remove("rec");$("flip").disabled=false;upload(new Blob(parts,{type:r.mimeType}),at,id)};r.start(1000);busy=true;document.body.classList.add("rec");$("flip").disabled=true;msg("Recording")}
+function stop(){if(rec?.state==="recording")rec.stop()}
+function upload(b,at,id){const x=new XMLHttpRequest();x.open("POST",`${base}take?session=${encodeURIComponent(id)}&startedAt=${at}`);x.setRequestHeader("content-type",b.type);x.upload.onprogress=e=>msg(`Sending video: ${Math.round(e.loaded/e.total*100)}%`);
+ x.onload=()=>{busy=false;x.status===200?msg("Sent. Ready for the next take."):bad()};const bad=x.onerror=()=>{busy=false;msg("Couldn't send the video. ");const r=document.createElement("button");r.textContent="Try again";r.onclick=()=>{busy=true;upload(b,at,id)};$("msg").append(r);say({type:"failed"})};x.send(b)}
+async function awake(){try{lock=await navigator.wakeLock?.request("screen")}catch{}}document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&stream){awake();if(stream.getVideoTracks()[0].readyState==="ended")camera().then(call)}});
+$("go").onclick=async()=>{$("err").textContent="";try{if(!navigator.mediaDevices)throw new Error("This browser doesn't allow camera access here. Open the link in Chrome or Safari.");await camera();awake();$("start").hidden=true;$("bar").hidden=false;listen()}catch(e){$("err").textContent=e.name==="NotAllowedError"?"Camera access is blocked. Allow it for this page, then try again.":e.message}};
+$("flip").onclick=async()=>{const old=face;face=face==="user"?"environment":"user";try{await camera()}catch{face=old;await camera()}if(desk)call()};
+</script></body></html>

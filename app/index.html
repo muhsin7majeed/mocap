@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: ws://localhost:* ws://127.0.0.1:*; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'">
+<title>Mocap</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='3' r='2.4' fill='%231B2327'/><path d='M8 6v5M3.5 7.5h9M8 11l-3 4M8 11l3 4' stroke='%231B2327' stroke-width='1.8' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<header>
+  <h1>Mocap</h1>
+  <nav id="steps" aria-label="Steps">
+    <button data-step="character">Character</button><button data-step="capture">Capture</button><button data-step="clean">Clean up</button><button data-step="export">Export</button>
+  </nav>
+  <p id="private">Videos stay on your devices</p>
+</header>
+<main>
+  <section id="stage" aria-label="3D view"><div id="hint" hidden></div><div id="count" hidden></div></section>
+  <aside id="side"></aside>
+</main>
+<footer id="timeline" hidden>
+  <button id="play" aria-label="Play">Play</button>
+  <div id="track"><canvas id="strip" aria-hidden="true"></canvas><input id="scrub" type="range" min="0" step="0.01" value="0" aria-label="Time"></div>
+  <output id="clock"></output>
+</footer>
+<div id="status" role="status" hidden></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
